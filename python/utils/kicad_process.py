@@ -16,6 +16,15 @@ from typing import List, Optional
 
 logger = logging.getLogger(__name__)
 
+# Executable names of the KiCad GUI. Matching the executable rather than the
+# command line keeps out processes that merely run from a path containing
+# "kicad", such as this server or a checkout named kicad-workspace.
+KICAD_GUI_NAMES = {"kicad", "pcbnew", "eeschema"}
+
+
+def _is_kicad_gui(executable: str) -> bool:
+    return executable.rsplit("/", 1)[-1].lower() in KICAD_GUI_NAMES
+
 
 class KiCADProcessManager:
     """Manages KiCAD process detection and launching"""
@@ -88,37 +97,8 @@ class KiCADProcessManager:
         system = platform.system()
 
         try:
-            if system == "Linux":
-                # Check for actual pcbnew/kicad binaries (not python scripts)
-                # Use exact process name matching to avoid matching our own kicad_interface.py
-                result = subprocess.run(
-                    ["pgrep", "-x", "pcbnew|kicad"], capture_output=True, text=True
-                )
-                if result.returncode == 0:
-                    return True
-                # Also check with -f for full path matching, but exclude our script
-                result = subprocess.run(
-                    ["pgrep", "-f", "/pcbnew|/kicad"], capture_output=True, text=True
-                )
-                # Double-check it's not our own process
-                if result.returncode == 0:
-                    pids = result.stdout.strip().split("\n")
-                    for pid in pids:
-                        try:
-                            cmdline = subprocess.run(
-                                ["ps", "-p", pid, "-o", "command="], capture_output=True, text=True
-                            )
-                            if "kicad_interface.py" not in cmdline.stdout:
-                                return True
-                        except:
-                            pass
-                return False
-
-            elif system == "Darwin":  # macOS
-                result = subprocess.run(
-                    ["pgrep", "-f", "KiCad|pcbnew"], capture_output=True, text=True
-                )
-                return result.returncode == 0
+            if system in ("Linux", "Darwin"):
+                return bool(KiCADProcessManager.get_process_info())
 
             elif system == "Windows":
                 return bool(KiCADProcessManager.get_running_pids())
@@ -279,6 +259,18 @@ class KiCADProcessManager:
             return False
 
     @staticmethod
+    def _ps_column(column: str) -> dict:
+        result = subprocess.run(
+            ["ps", "-axo", f"pid=,{column}="], capture_output=True, text=True, check=True
+        )
+        rows = {}
+        for line in result.stdout.splitlines():
+            pid, _, value = line.strip().partition(" ")
+            if pid.isdigit():
+                rows[pid] = value.strip()
+        return rows
+
+    @staticmethod
     def get_process_info() -> List[dict]:
         """
         Get information about running KiCAD processes
@@ -291,36 +283,20 @@ class KiCADProcessManager:
 
         try:
             if system in ["Linux", "Darwin"]:
-                result = subprocess.run(["ps", "aux"], capture_output=True, text=True)
-                for line in result.stdout.split("\n"):
-                    # Only match actual KiCAD binaries, not our MCP server processes
-                    if (
-                        ("pcbnew" in line.lower() or "kicad" in line.lower())
-                        and "kicad_interface.py" not in line
-                        and "grep" not in line
-                    ):
-                        parts = line.split()
-                        if len(parts) < 11:
-                            continue
-                        proc_name = parts[10]
-                        # ps shows a bare command name (no leading slash) when the
-                        # process was launched via $PATH lookup rather than an
-                        # absolute path, so also accept an exact "kicad"/"pcbnew"
-                        # basename alongside the path-based checks.
-                        base_name = proc_name.rsplit("/", 1)[-1].lower()
-                        if (
-                            "/pcbnew" in line
-                            or "/kicad" in line
-                            or "KiCad.app" in line
-                            or base_name in ("kicad", "pcbnew")
-                        ):
-                            processes.append(
-                                {
-                                    "pid": parts[1],
-                                    "name": proc_name,
-                                    "command": " ".join(parts[10:]),
-                                }
-                            )
+                # comm is the executable (a full path on macOS), so a Python
+                # script under a "kicad" folder reports "python", not "kicad".
+                # Read it separately from args: either can contain spaces.
+                executables = KiCADProcessManager._ps_column("comm")
+                commands = KiCADProcessManager._ps_column("args")
+                for pid, executable in executables.items():
+                    if _is_kicad_gui(executable):
+                        processes.append(
+                            {
+                                "pid": pid,
+                                "name": executable.rsplit("/", 1)[-1],
+                                "command": commands.get(pid, executable),
+                            }
+                        )
 
             elif system == "Windows":
                 for proc in KiCADProcessManager._windows_list_processes():
