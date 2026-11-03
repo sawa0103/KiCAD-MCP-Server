@@ -4,7 +4,6 @@ The server runs on KiCad's bundled Python, which lives inside KiCad.app, so a
 full-command-line match on "KiCad" always finds the server itself.
 """
 
-import re
 import subprocess
 from typing import List, Tuple
 
@@ -25,21 +24,20 @@ PCBNEW_GUI = (
 )
 
 
-def fake_pgrep(processes: List[Tuple[str, str]]):
-    """A subprocess.run stand-in that answers pgrep like BSD pgrep would."""
+def fake_ps(processes: List[Tuple[str, str]]):
+    """A subprocess.run stand-in that answers `ps -axo pid=,<column>=` like BSD ps would.
+
+    comm is the executable path, args the full command line.
+    """
 
     def run(cmd, **_kwargs):
-        assert cmd[0] == "pgrep", cmd
-        flags, pattern = cmd[1:-1], cmd[-1]
-        full = "-f" in flags
-        exact = "-x" in flags
-        hits = []
+        assert cmd[:2] == ["ps", "-axo"], cmd
+        column = cmd[2].split(",", 1)[1].rstrip("=")
+        lines = []
         for pid, (name, cmdline) in enumerate(processes, start=100):
-            target = cmdline if full else name
-            match = re.fullmatch(pattern, target) if exact else re.search(pattern, target)
-            if match:
-                hits.append(str(pid))
-        return subprocess.CompletedProcess(cmd, 0 if hits else 1, "\n".join(hits), "")
+            value = cmdline.split(" ", 1)[0] if column == "comm" else cmdline
+            lines.append(f"{pid} {value}")
+        return subprocess.CompletedProcess(cmd, 0, "\n".join(lines), "")
 
     return run
 
@@ -49,7 +47,7 @@ def macos(monkeypatch):
     monkeypatch.setattr(kicad_process.platform, "system", lambda: "Darwin")
 
     def with_processes(*processes: Tuple[str, str]) -> None:
-        monkeypatch.setattr(kicad_process.subprocess, "run", fake_pgrep(list(processes)))
+        monkeypatch.setattr(kicad_process.subprocess, "run", fake_ps(list(processes)))
 
     return with_processes
 
